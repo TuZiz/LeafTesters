@@ -1,0 +1,8 @@
+wait 2000
+open home create
+slot 28 ✔ 确认唤醒空岛
+wait 5000
+wait 4000
+open orders
+orderResult
+wait 900

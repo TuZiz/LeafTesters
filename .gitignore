@@ -1,0 +1,7 @@
+/build/
+/dist/
+/qa-server/
+/JavaTester-*.json
+/BedrockTester-*.json
+*.dpapi
+*.log

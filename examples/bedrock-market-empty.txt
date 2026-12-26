@@ -1,0 +1,16 @@
+wait 2000
+open market
+expect 玩家市场
+click 分类
+expect 市场分类
+click 返回市场
+expect 玩家市场
+click 我的上架
+expect 我的上架
+click 返回市场
+expect 玩家市场
+click 交易记录
+expect 交易记录
+click 返回市场
+expect 玩家市场
+back

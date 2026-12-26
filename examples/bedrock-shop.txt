@@ -1,0 +1,11 @@
+wait 2000
+open ymshop open main
+expect 官方商店
+click 材料商店
+expect 材料商店
+click 返回商店
+expect 官方商店
+click 生成器商店
+expect 生成器商店
+button 返回商店
+back

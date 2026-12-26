@@ -1,0 +1,12 @@
+wait 2000
+open market
+expect 星辰交易所
+click ❖ 分类
+expect 商品分类
+click 返回
+expect 星辰交易所
+click ❖ 交易记录
+expect 最近交易记录
+click ❖ 返回
+expect 星辰交易所
+back

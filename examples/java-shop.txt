@@ -1,0 +1,14 @@
+wait 2000
+open ymshop open main
+button 生成器商店
+slot 3 材料商店
+expect 材料商店
+click 返回商店分类
+button 生成器商店
+slot 0 生成器商店
+expect 生成器商店
+click 返回商店导航
+button 材料商店
+back
+
+

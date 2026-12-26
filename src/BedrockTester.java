@@ -1,0 +1,346 @@
+import com.google.gson.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.security.*;
+import java.nio.charset.StandardCharsets;
+import io.netty.bootstrap.Bootstrap;
+import io.netty.channel.*;
+import io.netty.channel.nio.NioEventLoopGroup;
+import org.cloudburstmc.netty.channel.nethernet.*;
+import org.cloudburstmc.netty.channel.nethernet.config.NetherChannelOption;
+import org.cloudburstmc.netty.channel.nethernet.signaling.NetherNetHTTPClientSignaling;
+import org.cloudburstmc.netty.util.nethernet.*;
+import org.cloudburstmc.protocol.bedrock.*;
+import org.cloudburstmc.protocol.bedrock.codec.v2259.Bedrock_v2259;
+import org.cloudburstmc.protocol.bedrock.packet.*;
+import org.cloudburstmc.protocol.bedrock.data.*;
+import org.cloudburstmc.protocol.bedrock.data.auth.*;
+import org.cloudburstmc.protocol.bedrock.data.command.*;
+import org.cloudburstmc.protocol.bedrock.data.inventory.*;
+import org.cloudburstmc.protocol.bedrock.data.inventory.itemstack.request.*;
+import org.cloudburstmc.protocol.bedrock.data.inventory.itemstack.request.action.*;
+import org.cloudburstmc.protocol.bedrock.data.definitions.ItemDefinition;
+import org.cloudburstmc.protocol.bedrock.netty.initializer.BedrockClientInitializer;
+import org.cloudburstmc.protocol.bedrock.netty.codec.compression.*;
+import org.cloudburstmc.protocol.bedrock.netty.codec.packet.BedrockPacketCodec_v3;
+import org.cloudburstmc.protocol.common.*;
+import org.cloudburstmc.math.vector.*;
+import org.geysermc.geyser.network.bedrock.nethernet.codec.NetherNetFrameCodec;
+import net.raphimc.minecraftauth.MinecraftAuth;
+import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
+import net.raphimc.minecraftauth.msa.service.impl.DeviceCodeMsaAuthService;
+import org.jose4j.jws.JsonWebSignature;
+
+public class BedrockTester extends Tester implements BedrockPacketHandler {
+    static final int VERSION=2259;
+    static final String GAME="1.26.71";
+    BedrockClientSession session;
+    EventLoopGroup group;
+    Channel channel;
+    LoginPacket login;
+    UUID player;
+    long entity,tick;
+    Vector3f position,rotation;
+    int window=-1,request=-1;
+    final Map<Integer,ItemData> items=new TreeMap<>();
+    volatile boolean closing;
+    public static void main(String[] args)throws Exception{
+        if(args.length==3&&args[0].equals("probe")){
+            var result=NetherNetHTTPClientSignaling.probe(new java.net.InetSocketAddress(args[1],Integer.parseInt(args[2])),settings()).get(12,TimeUnit.SECONDS);
+            check(result.motd()!=null);
+            System.out.println("NetherNet OK "+result.scheme());
+            return;
+        }
+        new BedrockTester().run(args);
+    }
+
+    static String skin(KeyPair pair,String address,UUID device)throws Exception{
+        var v=new TreeMap<String,Object>();
+        v.put("GameVersion",GAME);v.put("ServerAddress",address);
+        v.put("DeviceId",device.toString());v.put("DeviceOS",7);v.put("DeviceModel","Windows");
+        v.put("ClientRandomId",new SecureRandom().nextLong());v.put("LanguageCode","zh_CN");
+        v.put("CurrentInputMode",1);v.put("DefaultInputMode",1);v.put("UIProfile",0);v.put("GuiScale",-1);
+        v.put("SelfSignedId",UUID.randomUUID().toString());v.put("ThirdPartyNameOnly",false);
+        v.put("SkinId","Standard_Custom");v.put("SkinImageWidth",64);v.put("SkinImageHeight",64);
+        byte[] pixels=new byte[64*64*4];Arrays.fill(pixels,(byte)255);
+        v.put("SkinData",Base64.getEncoder().encodeToString(pixels));
+        v.put("SkinResourcePatch",Base64.getEncoder().encodeToString("{\"geometry\":{\"default\":\"geometry.humanoid.custom\"}}".getBytes(StandardCharsets.UTF_8)));
+        for(String k:List.of("SkinGeometryData","CapeData","CapeId","SkinAnimationData","PlatformOnlineId","PlatformOfflineId","PlayFabId"))v.put(k,"");
+        for(String k:List.of("PremiumSkin","PersonaSkin","CapeOnClassicSkin","TrustedSkin","IsEditorMode","OverrideSkin"))v.put(k,false);
+        for(String k:List.of("AnimatedImageData","PersonaPieces","PieceTintColors"))v.put(k,List.of());
+        v.put("CapeImageWidth",0);v.put("CapeImageHeight",0);v.put("ArmSize","wide");v.put("SkinColor","#ffffff");
+        var jws=new JsonWebSignature();
+        jws.setAlgorithmHeaderValue("ES384");jws.setHeader("x5u",Base64.getEncoder().encodeToString(pair.getPublic().getEncoded()));
+        jws.setKey(pair.getPrivate());jws.setPayload(new Gson().toJson(v));return jws.getCompactSerialization();
+    }
+    static org.cloudburstmc.netty.channel.nethernet.signaling.HttpSignalingSettings settings(){
+        return org.cloudburstmc.netty.channel.nethernet.signaling.HttpSignalingSettings.DEFAULT
+            .withClientInfo(new org.cloudburstmc.netty.channel.nethernet.signaling.ClientInfo(GAME,VERSION,7));
+    }
+    static NetherNetHTTPClientSignaling signaling(){
+        return new NetherNetHTTPClientSignaling(settings());
+    }
+    void connect(String host,int port,boolean local)throws Exception{
+        check(!local&&Bedrock_v2259.CODEC.getProtocolVersion()==VERSION);
+        TokenTrust serverTrust=TokenTrust.MINECRAFT_AUTH;
+        if("127.0.0.1".equals(host)&&port==25976){
+            var encoded=java.nio.file.Files.readAllBytes(java.nio.file.Path.of("qa-server","qa-public.der"));
+            var publicKey=KeyFactory.getInstance("EC").generatePublic(new java.security.spec.X509EncodedKeySpec(encoded));
+            serverTrust=TokenTrust.pinnedTo(publicKey);
+            event("QA server key pinned");
+        }
+        String mode=System.getProperty("leaf.qa.login","once");
+        boolean cached=mode.equals("remember")||mode.equals("renew")||mode.equals("cached");
+        if(cached)check(host.equals("127.0.0.1")&&port==25976);
+        BedrockAuthManager auth=null;
+        if(mode.equals("remember")||mode.equals("cached")){
+            try{auth=BedrockCache.load(GAME);}
+            catch(Exception bad){event("CACHE unavailable, use renew");throw new java.io.IOException();}
+        }
+        if(mode.equals("cached")&&auth==null)throw new java.io.IOException();
+        boolean reused=auth!=null;
+        event(reused?"AUTH local cache":"AUTH Microsoft");
+        if(!reused)auth=BedrockAuthManager.create(MinecraftAuth.createHttpClient(),GAME)
+            .login(DeviceCodeMsaAuthService::new,(java.util.function.Consumer<net.raphimc.minecraftauth.msa.model.MsaDeviceCode>)Tester::authorize);
+        event("AUTH Minecraft");
+        net.raphimc.minecraftauth.bedrock.model.MinecraftMultiplayerToken token;
+        try{token=auth.getMinecraftMultiplayerToken().getUpToDate();}
+        catch(Exception e){
+            if(reused)event("CACHE refresh failed, retry or use renew");
+            throw e;
+        }
+        if(cached){
+            try{BedrockCache.save(auth);event("CACHE saved");}
+            catch(Exception e){event("WARN CACHE write failed");}
+        }
+        player=token.getUuid();
+        var key=auth.getSessionKeyPair();
+        login=new LoginPacket();login.setProtocolVersion(VERSION);
+        login.setAuthPayload(new TokenPayload(token.getToken(),AuthType.FULL));
+        login.setClientJwt(skin(key,host+":"+port,auth.getDeviceId()));
+        var identity=OperatorIdentity.fromToken(key,token.getToken(),host);
+        group=new NioEventLoopGroup(1);
+        var bootstrap=new Bootstrap().group(group)
+            .channelFactory(NetherNetChannelFactory.client(signaling()))
+            .option(NetherChannelOption.NETHER_CLIENT_IDENTITY,identity)
+            .option(NetherChannelOption.NETHER_CLIENT_SERVER_TRUST,serverTrust)
+            .option(NetherChannelOption.NETHER_CLIENT_MAX_HANDSHAKE_ATTEMPTS,1)
+            .handler(initializer());
+        event("CONNECT NetherNet");
+        var result=bootstrap.connect(host,port);channel=result.channel();
+        check(result.await(40,TimeUnit.SECONDS));if(!result.isSuccess())throw new java.io.IOException("NetherNet",result.cause());
+    }
+    BedrockClientInitializer initializer(){
+        return new BedrockClientInitializer(){
+            protected void preInitChannel(Channel c){
+                c.attr(PacketDirection.ATTRIBUTE).set(PacketDirection.SERVER_BOUND);
+                c.pipeline().addLast("nethernet-frame-codec",NetherNetFrameCodec.INSTANCE)
+                    .addLast("compression-codec",new CompressionCodec(new SimpleCompressionStrategy(new NoopCompression()),false));
+            }
+            protected void initPacketCodec(Channel c){c.pipeline().addLast("bedrock-packet-codec",new BedrockPacketCodec_v3());}
+            protected BedrockPeer createPeer(Channel c){
+                return new BedrockPeer(c,this::createSession){public int getRakVersion(){return 11;}};
+            }
+            protected void initSession(BedrockClientSession s){
+                event("SESSION NetherNet");session=s;s.setCodec(Bedrock_v2259.CODEC);s.setPacketHandler(BedrockTester.this);
+                var req=new RequestNetworkSettingsPacket();req.setProtocolVersion(VERSION);s.sendPacketImmediately(req);
+            }
+        };
+    }
+    public void onDisconnect(CharSequence reason){if(!closing)fail("Bedrock disconnected");}
+    public void close(){
+        closing=true;
+        if(channel!=null)channel.close().awaitUninterruptibly(2000);
+        if(group!=null)group.shutdownGracefully(0,2,TimeUnit.SECONDS).awaitUninterruptibly(2500);
+    }
+    void send(BedrockPacket p){session.sendPacket(p);}
+    void command(String cmd){
+        var p=new CommandRequestPacket();p.setCommand("/"+cmd);
+        p.setCommandOriginData(new CommandOriginData(CommandOriginType.PLAYER,player,UUID.randomUUID().toString(),entity));
+        send(p);
+    }
+    static ModalFormResponsePacket answer(int id,int index){
+        var p=new ModalFormResponsePacket();p.setFormId(id);
+        if(index<0)p.setCancelReason(Optional.of(ModalFormCancelReason.USER_CLOSED));
+        else{p.setCancelReason(Optional.empty());p.setFormData(index+"\n");}
+        return p;
+    }
+    void form(int id,String json){
+        var obj=JsonParser.parseString(json).getAsJsonObject();
+        String title=obj.get("title").getAsString();
+        var buttons=new TreeMap<Integer,String>();
+        if("form".equals(obj.get("type").getAsString())){
+            var array=obj.getAsJsonArray("buttons");
+            for(int i=0;i<array.size();i++)buttons.put(i,array.get(i).getAsJsonObject().get("text").getAsString());
+        }
+        show(title,buttons,i->send(answer(id,i)),()->send(answer(id,-1)));
+    }
+    static ItemStackRequestSlotData slot(ContainerSlotType type,int i,int id){
+        return new ItemStackRequestSlotData(type,i,id,new FullContainerName(type,null));
+    }
+    static ItemStackRequestPacket take(int req,int i,int netId,int count){
+        var action=new TakeAction(count,slot(ContainerSlotType.LEVEL_ENTITY,i,netId),slot(ContainerSlotType.CURSOR,0,0));
+        var p=new ItemStackRequestPacket();
+        p.getRequests().add(new ItemStackRequest(req,new ItemStackRequestAction[]{action},new String[0]));
+        return p;
+    }
+    void chest(){
+        int id=window;
+        var names=new TreeMap<Integer,String>();
+        items.forEach((i,it)->{
+            if(it==null||it.isNull()||it.getTag()==null)return;
+            String name=it.getTag().getCompound("display").getString("Name","");
+            if(!clean(name).isBlank())names.put(i,name);
+        });
+        show("箱子",names,i->{
+            var it=items.get(i);check(window==id&&it!=null&&it.getNetId()>0);
+            send(take(request,i,it.getNetId(),it.getCount()));request-=2;
+        },()->{
+            var p=new ContainerClosePacket();p.setId((byte)id);p.setType(ContainerType.CONTAINER);
+            window=-1;send(p);
+        });
+    }
+    final Set<UUID> pending=new HashSet<>();
+    final Map<UUID,Download> downloads=new HashMap<>();
+    static class Download{
+        final ResourcePackDataInfoPacket info;
+        final MessageDigest digest;
+        int index;
+        long length;
+        Download(ResourcePackDataInfoPacket p)throws Exception{
+            info=p;digest=MessageDigest.getInstance("SHA-256");
+            check(p.getChunkCount()>0&&p.getChunkCount()<=65536&&p.getCompressedPackSize()<=536870912);
+        }
+        ResourcePackChunkRequestPacket next(){
+            var r=new ResourcePackChunkRequestPacket();r.setPackId(info.getPackId());r.setPackVersion(info.getPackVersion());r.setChunkIndex(index);return r;
+        }
+        boolean accept(ResourcePackChunkDataPacket p){
+            check(p.getChunkIndex()==index&&info.getPackId().equals(p.getPackId()));
+            length+=p.getData().readableBytes();check(length<=info.getCompressedPackSize());
+            digest.update(p.getData().nioBuffer());
+            if(++index<info.getChunkCount())return false;
+            check(length==info.getCompressedPackSize()&&MessageDigest.isEqual(digest.digest(),info.getHash()));return true;
+        }
+    }
+    void packs(ResourcePackClientResponsePacket.Status status,List<String> ids){
+        var p=new ResourcePackClientResponsePacket();p.setStatus(status);p.getPackIds().addAll(ids);send(p);
+    }
+    void heartbeat(){
+        if(position==null||closing)return;
+        var p=new PlayerAuthInputPacket();
+        p.setPosition(position);p.setRotation(rotation);p.setTick(++tick);p.setDelta(Vector3f.ZERO);
+        p.setMotion(Vector2f.ZERO);p.setAnalogMoveVector(Vector2f.ZERO);p.setRawMoveVector(Vector2f.ZERO);
+        p.setInteractRotation(Vector2f.ZERO);p.setCameraOrientation(Vector3f.UNIT_Z);
+        p.setInputMode(InputMode.MOUSE);p.setInputInteractionModel(InputInteractionModel.CROSSHAIR);p.setPlayMode(ClientPlayMode.NORMAL);
+        send(p);
+    }
+    public synchronized PacketSignal handlePacket(BedrockPacket packet){
+        try{
+            switch(packet){
+                case TextPacket p->{if(p.getType()==TextPacket.Type.SYSTEM||p.getType()==TextPacket.Type.RAW)notice(p.getMessage());}
+                case NetworkSettingsPacket p->{
+                    event("LOGIN Bedrock");
+                    session.setCompression(p.getCompressionAlgorithm());session.sendPacketImmediately(login);login=null;
+                }
+                case PlayStatusPacket p->{
+                    event("STATUS "+p.getStatus());
+                    if(p.getStatus()==PlayStatusPacket.Status.LOGIN_SUCCESS)send(new ClientCacheStatusPacket());
+                    else if(p.getStatus()==PlayStatusPacket.Status.PLAYER_SPAWN){
+                        var init=new SetLocalPlayerAsInitializedPacket();init.setRuntimeEntityId(entity);send(init);
+                        var end=new ServerboundLoadingScreenPacket();end.setType(ServerboundLoadingScreenPacketType.END_LOADING_SCREEN);send(end);
+                        ready();
+                    }else fail(p.getStatus().name());
+                }
+                case ResourcePacksInfoPacket p->{
+                    var ids=new ArrayList<String>();
+                    for(var pack:p.getResourcePackInfos()){
+                        check(pending.add(pack.getPackId()));ids.add(pack.getPackId()+"_"+pack.getPackVersion());
+                    }
+                    packs(ids.isEmpty()?ResourcePackClientResponsePacket.Status.HAVE_ALL_PACKS:ResourcePackClientResponsePacket.Status.SEND_PACKS,ids);
+                }
+                case ResourcePackDataInfoPacket p->{
+                    check(pending.contains(p.getPackId()));
+                    var d=new Download(p);downloads.put(p.getPackId(),d);send(d.next());
+                }
+                case ResourcePackChunkDataPacket p->{
+                    var d=downloads.get(p.getPackId());
+                    if(!d.accept(p))send(d.next());
+                    else{
+                        downloads.remove(p.getPackId());pending.remove(p.getPackId());event("PACK SHA256 OK "+d.length);
+                        if(pending.isEmpty())packs(ResourcePackClientResponsePacket.Status.HAVE_ALL_PACKS,List.of());
+                    }
+                }
+                case ResourcePackStackPacket p->{check(pending.isEmpty());packs(ResourcePackClientResponsePacket.Status.COMPLETED,List.of());}
+                case StartGamePacket p->{
+                    entity=p.getRuntimeEntityId();position=p.getPlayerPosition();tick=p.getCurrentTick();
+                    rotation=Vector3f.from(p.getRotation().getX(),p.getRotation().getY(),p.getRotation().getY());
+                    var radius=new RequestChunkRadiusPacket();radius.setRadius(4);radius.setMaxRadius(4);send(radius);
+                    channel.eventLoop().scheduleAtFixedRate(this::heartbeat,50,50,TimeUnit.MILLISECONDS);
+                }
+                case ItemComponentPacket p->session.getPeer().getCodecHelper().setItemDefinitions(
+                    SimpleDefinitionRegistry.<ItemDefinition>builder().addAll(p.getItems()).build());
+                case MovePlayerPacket p->{if(p.getRuntimeEntityId()==entity){position=p.getPosition();rotation=p.getRotation();}}
+                case NetworkStackLatencyPacket p->{
+                    if(p.isFromServer()){var reply=new NetworkStackLatencyPacket();reply.setTimestamp(p.getTimestamp());reply.setFromServer(false);send(reply);}
+                }
+                case ModalFormRequestPacket p->form(p.getFormId(),p.getFormData());
+                case ContainerOpenPacket p->{clear();items.clear();window=p.getType()==ContainerType.CONTAINER?Byte.toUnsignedInt(p.getId()):-1;}
+                case ContainerClosePacket p->{if(Byte.toUnsignedInt(p.getId())==window){clear();window=-1;}}
+                case InventoryContentPacket p->{
+                    if(window>0&&p.getContainerId()==window){
+                        items.clear();int i=0;for(var it:p.getContents())items.put(i++,it);chest();
+                    }
+                }
+                case InventorySlotPacket p->{if(window>0&&p.getContainerId()==window){items.put(p.getSlot(),p.getItem());chest();}}
+                case ItemStackResponsePacket p->{for(var e:p.getEntries())event("STACK "+e.getResult());}
+                case DisconnectPacket p->fail("Bedrock disconnect");
+                default->{}
+            }
+        }catch(Exception e){fail(packet.getClass().getSimpleName()+" "+e.getClass().getSimpleName());}
+        return PacketSignal.HANDLED;
+    }
+    void heartbeatTest(io.netty.channel.embedded.EmbeddedChannel c)throws Exception{
+        position=rotation=Vector3f.ZERO;heartbeat();
+        c.runPendingTasks();c.checkException();
+        var b=c.readOutbound();check(b!=null);io.netty.util.ReferenceCountUtil.release(b);
+    }
+    void test()throws Exception{
+        BedrockCache.test();
+        var codec=Bedrock_v2259.CODEC;
+        check(codec.getProtocolVersion()==VERSION);
+        var helper=codec.createHelper();
+        form(41,"{\"type\":\"form\",\"title\":\"星图 · 玩家市场\",\"buttons\":[{\"text\":\"〔1〕返回\"},{\"text\":\"〔4〕分类\"}]}");
+        expect("玩家市场");
+        for(var packet:List.of(answer(41,1),answer(41,-1),take(-1,4,11,1))){
+            var buf=io.netty.buffer.Unpooled.buffer();
+            try{
+                codec.tryEncode(helper,buf,packet);
+                var copy=codec.tryDecode(helper,buf,codec.getPacketDefinition(packet.getClass()).getId());
+                check(copy.getClass()==packet.getClass()&&!buf.isReadable());
+                if(copy instanceof ModalFormResponsePacket p)check(p.getFormId()==41&&Objects.equals(p.getFormData(),((ModalFormResponsePacket)packet).getFormData()));
+            }finally{buf.release();}
+        }
+        BedrockAuthManager.create(MinecraftAuth.createHttpClient(),GAME);
+        var data="test".getBytes(StandardCharsets.UTF_8);
+        var info=new ResourcePackDataInfoPacket();info.setPackId(UUID.randomUUID());info.setChunkCount(1);
+        info.setCompressedPackSize(data.length);info.setHash(MessageDigest.getInstance("SHA-256").digest(data));
+        var chunk=new ResourcePackChunkDataPacket();chunk.setPackId(info.getPackId());
+        chunk.setData(io.netty.buffer.Unpooled.wrappedBuffer(data));
+        try{check(new Download(info).accept(chunk));info.setHash(new byte[32]);
+            boolean rejected=false;
+            try{new Download(info).accept(chunk);}catch(IllegalStateException expected){rejected=true;}
+            check(rejected);
+        }finally{chunk.release();}
+        var signal=signaling();
+        try{check(NetherNetChannelFactory.client(signal)!=null);}finally{signal.close();}
+        var embedded=new io.netty.channel.embedded.EmbeddedChannel(initializer());
+        try{
+            embedded.checkException();
+            check(session!=null&&session.getCodec().getProtocolVersion()==VERSION);
+            player=UUID.randomUUID();
+            command("orders");
+            heartbeatTest(embedded);
+        }finally{closing=true;embedded.finishAndReleaseAll();}
+        event("Bedrock "+GAME+" / "+VERSION);
+    }
+}
