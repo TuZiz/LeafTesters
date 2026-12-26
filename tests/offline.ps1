@@ -13,9 +13,11 @@ try {
   if($LASTEXITCODE){throw 'lint failed'}
   java -jar $jar lint bad.yml 2>bad.log
   if(!$LASTEXITCODE){throw 'accepted invalid hotbar index'}
-  javac -proc:none -encoding UTF-8 -cp $jar -d . "$PSScriptRoot/$flow.java"
+  javac -proc:none -encoding UTF-8 -cp $jar -d . "$PSScriptRoot/$flow.java" "$PSScriptRoot/WorldChecks.java"
   if($LASTEXITCODE){throw 'test compilation failed'}
-  foreach($file in "$root/examples/orders.txt","$root/examples/item-flow.yml","$PSScriptRoot/transfer.txt"){
+  java -cp ".;$jar" WorldChecks $flow
+  if($LASTEXITCODE){throw 'world guards failed'}
+  foreach($file in "$root/examples/orders.txt","$root/examples/item-flow.yml","$PSScriptRoot/transfer.txt","$PSScriptRoot/world.yml"){
    java -cp ".;$jar" $flow connect mock 1 $file
    if($LASTEXITCODE){throw "mock flow failed $client $file"}
   }

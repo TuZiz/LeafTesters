@@ -1,0 +1,10 @@
+# 使用前确认出生点向南两格为无障碍平地。
+look 0 0
+save startZ z
+move 0 2
+delta startZ >= 1.95
+jump
+sneak on
+wait 250
+sneak off
+state

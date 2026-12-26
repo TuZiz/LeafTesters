@@ -1,4 +1,6 @@
 import com.google.gson.*;
+import org.cloudburstmc.math.vector.Vector3d;
+import org.cloudburstmc.math.vector.Vector3i;
 import java.util.*;
 import java.nio.file.*;
 import java.time.*;
@@ -11,6 +13,11 @@ abstract class Tester implements AutoCloseable {
     final CountDownLatch joined=new CountDownLatch(1);
     volatile String failure;
     final PlayerState playerState=new PlayerState(this);
+    final World world=new World(this);
+    void stopMoving(){}
+    abstract void motion(Vector3d delta,boolean forward,boolean jumping,boolean ground);
+    abstract void blockAction(String action,Vector3i pos,int side,Vector3d hit);
+    abstract void interact(long id);
     abstract void operate(String action,int slot,int target);
     boolean pendingAction(){return false;}
     boolean hasView(){return view!=null;}
@@ -34,6 +41,7 @@ abstract class Tester implements AutoCloseable {
     synchronized void show(String title,Map<Integer,String> entries,java.util.function.IntConsumer press,Runnable cancel){
         var items=new TreeMap<Integer,String>();entries.forEach((k,v)->items.put(k,clean(v)));
         view=new View(clean(title),Map.copyOf(items),press,cancel);
+        playerState.message("dialogue",title);
         event("VIEW "+view.title()+" "+items);
         var seen=new HashSet<String>();
         for(String s:items.values()){
@@ -110,7 +118,10 @@ abstract class Tester implements AutoCloseable {
             case "back"->{synchronized(this){var v=view;check(v!=null);clear();v.cancel().run();}}
             case "wait"->{int ms=Integer.parseInt(arg);check(ms>=0&&ms<=15000);Thread.sleep(ms);}
             case "list"->{synchronized(this){if(view!=null)event(view.title()+" "+view.entries());}}
-            default->{synchronized(this){playerState.execute(a[0],arg);}}
+            default->{synchronized(this){
+                if(World.OPS.contains(a[0]))world.execute(a[0],arg);
+                else playerState.execute(a[0],arg);
+            }}
         }
         event("OK "+line);
     }
@@ -164,7 +175,7 @@ abstract class Tester implements AutoCloseable {
             live=true;connect(host,port,local);
             check(joined.await(120,TimeUnit.SECONDS)&&failure==null);
             if(manual){
-                System.out.println("open orders | open market | open ymshop open main | list | click 完整名称 | back | state | inventory | select 0 | use | quit");
+                System.out.println("open orders | open market | open ymshop open main | list | click 完整名称 | back | state | inventory | select 0 | use | move 0 1 | entities | talk 名称 | quit");
                 var input=new BufferedReader(System.console()==null?new InputStreamReader(System.in):System.console().reader());
                 for(String s;failure==null&&(s=input.readLine())!=null&&!s.equals("quit");){
                     try{step(s,true);}catch(Exception e){event("操作未完成，请检查语法、状态和菜单");}

@@ -49,8 +49,8 @@ final class Scenario {
         }
         return result;
     }
-    static final Set<String> channels=Set.of("chat","actionbar","title","subtitle","bossbar","score","any");
-    static final Set<String> stats=Set.of("health","food","saturation","level","xp","x","y","z","held","free");
+    static final Set<String> channels=Set.of("dialogue","chat","actionbar","title","subtitle","bossbar","score","any");
+    static final Set<String> stats=Set.of("health","food","saturation","level","xp","x","y","z","yaw","pitch","held","free");
     static final String ops="(?:==|!=|>=|<=|>|<)";
     static int number(String s,int max){
         int i=Integer.parseInt(s);
@@ -89,7 +89,7 @@ final class Scenario {
                 if(a[0].equals("delta"))require(metric.matches("\\w+"),"无效变量名");
                 else if(!a[0].equals("expect_item"))require(stats.contains(metric)||metric.matches("item:.+"),"未知指标 "+metric);
             }
-            default->throw new IllegalArgumentException("未知步骤 "+a[0]);
+            default->World.validate(a[0],v,args);
         }
     }
 }

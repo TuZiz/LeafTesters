@@ -1,10 +1,51 @@
-# LeafTesters 双端流程测试工具 0.2.0
+# LeafTesters 双端流程测试工具 0.3.0
 
 本机独立运行，JDK 25。不要放入 plugins。保留 dist/lib 和两个 JAR 的相对位置。两端使用独立的协议依赖，Java 26.3 锁定 777，Bedrock 26.71 锁定 2259，连接方式为 NetherNet 内置信令。仅供本机授权测试。
 
-## v0.2 双端流程测试
+## v0.3 移动、方块和 NPC
 
-Windows x64 下载 [免安装版](https://github.com/TuZiz/LeafTesters/releases/download/v0.2.0/LeafTesters-0.2.0-windows-x64.zip)，完整解压，双击 SelfTest.cmd 验证环境。以下命令在解压目录打开 PowerShell 运行。前两条只检查语法，后两条需要将 HOST 和 PORT 替换成获准连接的服务器地址与端口。
+移动与交互会改变角色或世界。请使用获准测试的角色和区域。首次执行前先检查示例中的坐标、快捷格和对话选项。以下脚本需要测试角色与名为“守卫”的 NPC 相距不超过三格，且插件提供相应选项。
+
+```yaml
+name: 接取守卫任务
+client: both
+steps:
+  - select: 0
+  - entities
+  - expect_entity: 守卫
+  - talk: 守卫
+  - expect_dialogue: 欢迎
+  - choose: 接取任务
+  - expect_dialogue: 已接取
+```
+
+| 指令 | 行为 |
+|---|---|
+| look 90 15 | 设置水平角和俯仰角，单位为度。水平 0 朝南，正俯仰朝下 |
+| move 0 2 | 在平地朝指定方向行走，相对位移为 X、Z，单次 0.01 至 32 格 |
+| jump / sneak on / sneak off | 原地跳跃或切换潜行。YAML 映射中的 on、off 需加引号 |
+| expect_position 0 64 2 0.2 | 等待脚下坐标进入目标半径。可用 state 查看坐标、yaw 和 pitch |
+| use_block 1 64 1 up | 朝目标方块上表面使用主手，可触发按钮、箱子等。面可选 down、up、north、south、west、east |
+| place_block 1 64 1 up | 先 select 装有方块的快捷格，指向支撑方块及放置面，等待后续断言确认结果 |
+| break_block 1 65 1 up 1200 | 对指定方块开始挖掘，1200 毫秒后发送完成请求。时间范围 50 至 15000 毫秒，按工具与硬度设置 |
+| expect_block_update 1 65 1 | 等待该坐标的方块更新。可追加本端协议状态 ID，命中后消费该记录 |
+| entities / expect_entity 守卫 | 列出或等待 32 格内的实体。按完整名称、type:villager 或 id:42 匹配，编号只在当前会话有效 |
+| interact id:42 / talk 守卫 | 朝向并右键三格内唯一匹配的实体。talk 先清空旧消息，避免把旧对白当成新反馈 |
+| expect_dialogue 欢迎 | 匹配聊天、标题、副标题、动作栏、菜单标题、基岩表单正文或 NPC 对白的一段文字 |
+| choose 接取任务 | 选择唯一同名按钮，清空上一步消息后提交。重复名称可改用旧指令 slot 指定格子 |
+| advance | 短按潜行键，适合用潜行推进的剧情。之后用 expect_dialogue 核对下一句 |
+
+**验收边界**
+
+- move 和 jump 依赖平坦、无遮挡的地面，没有自动寻路、地形碰撞或自动绕障。位置包含客户端预测，移动期间收到服务器位置修正会终止当前动作。请用服务器消息、背包变化或菜单等独立信号核对插件效果。
+- 方块操作使用绝对坐标，点击面中心须在视点 4.5 格内。只记录服务端发来的方块增量更新，最多保留 4096 个坐标，不解析完整区块。更新也可能是服务器回滚，请核对状态 ID 或物品差值。基岩未收到目标方块更新时使用默认运行时 ID 0，部分服务器可能拒绝。
+- 只匹配已下发的实体、名称和文本。显示名若来自独立悬浮字，先用 entities 查找实际交互目标。Java 支持通过消息、潜行和九列菜单对话，基岩另支持简单表单、双按钮弹窗及已关联实体的原生 NPC 对话。不自动执行聊天链接、任意服务器指令或仅靠资源包画面展示的选项。
+- examples/movement.txt、examples/block.yml、examples/npc.yml 是可改写的示例。tests/world.yml 供模拟回包测试使用，包含挖掘操作，不要直接用于线上世界。
+
+
+## 运行与脚本兼容
+
+Windows x64 下载 [免安装版](https://github.com/TuZiz/LeafTesters/releases/download/v0.3.0/LeafTesters-0.3.0-windows-x64.zip)，完整解压，双击 SelfTest.cmd 验证环境。以下命令在解压目录打开 PowerShell 运行。前两条只检查语法，后两条需要将 HOST 和 PORT 替换成获准连接的服务器地址与端口。
 
     .\JavaTester.cmd lint examples/status.yml examples/orders.txt
     .\BedrockTester.cmd lint examples/item-flow.yml
@@ -45,7 +86,7 @@ steps:
 - 背包格从 0 起，0–8 为快捷栏，9–35 为主背包。关掉容器后再操作。服务器未同步、拒绝或延迟回包时可能超时，重试前先检查物品。只支持快捷切换、主手使用、与快捷格交换和单个丢弃，未实现合成和自动装备。
 - 保留最近 256 条非空消息，匹配成功会消费该条，操作前用 clear_messages 隔离旧事件。score、bossbar 监听更新包，不重建完整画面。报告记录步骤和断言结果，不主动转储全部聊天。
 - TXT 报告的 STEP 对应原文件行号，YAML 对应步骤序号。脚本失败会中止并以非零状态退出。脚本与报告勿写入敏感信息。
-- 开发环境使用 JDK 25，先运行 ./build.ps1，再运行 ./tests/offline.ps1。后者使用模拟回包验证 YAML 兑换、TXT 换格与丢弃、拒绝回执和语法失败，不登录服务器。
+- 开发环境使用 JDK 25，先运行 ./build.ps1，再运行 ./tests/offline.ps1。后者使用模拟回包验证 YAML 兑换、TXT 换格与丢弃、拒绝回执、语法失败及世界交互与对话，不登录服务器。
 
 ## 直接使用 JAR
 
@@ -63,7 +104,7 @@ steps:
 
 Java local 仅连接本机离线模式，默认测试角色 LeafUITest。Java 正版服务器可用 connect 主机 端口。基岩 connect 填信令端口。直接运行 JAR 的 connect 默认单次授权，登录信息不写入报告。专用基岩脚本默认使用下述本机缓存。仅核对本人发起的请求。不要把验证码发给他人。不会读取现有游戏登录信息，也不自动处理 AuthMe、注册或任何额外验证。若测试服有额外登录关卡，角色可能停在那里。不要为测试停用正式服验证。
 
-省略脚本文件进入交互模式。操作输出只代表已发送，换页成功需要后续 expect 或 button 验证。脚本按行执行。每条断言最多等待约 15 秒。连接后在当前工作目录写入工具名加时间戳的 JSON 记录，包含界面标题、按钮文字和步骤，请按本地游戏数据保管。非零退出码表示出现错误。
+省略脚本文件进入交互模式。操作输出只代表已发送，换页成功需要后续 expect 或 button 验证。脚本按行执行。每条断言默认等待约 15 秒。连接后在当前工作目录写入工具名加时间戳的 JSON 记录，包含界面标题、按钮文字和步骤，请按本地游戏数据保管。非零退出码表示出现错误。
 
 | 指令 | 含义 |
 |---|---|
@@ -81,9 +122,9 @@ Java local 仅连接本机离线模式，默认测试角色 LeafUITest。Java �
 ## 脚本和边界
 
 - examples/java-market.txt 和 java-shop.txt 按本地 StarMarket、Ymshop 菜单定义编写。Java 只处理普通九列菜单上半区有名称的物品，按左键提交。Java 不渲染资源包，收到请求会拒绝，强制包服务器可能断开。
-- examples/bedrock-shop.txt 和 bedrock-market-empty.txt 针对 BedrockUI 的按钮表单。后者适用于无在售商品的市场，有货时入口可能收在功能页。基岩支持简单表单选择、取消、普通箱子有名称的物品点击。输入表单与双按钮弹窗目前仅支持取消。基岩分块包在内存核对 SHA256，不执行资源内容。
+- examples/bedrock-shop.txt 和 bedrock-market-empty.txt 针对 BedrockUI 的按钮表单。后者适用于无在售商品的市场，有货时入口可能收在功能页。基岩支持简单表单选择、取消、普通箱子有名称的物品点击。双按钮弹窗可以选择或取消，输入表单目前仅支持取消。基岩分块包在内存核对 SHA256，不执行资源内容。
 - examples/orders.txt 两端共用。岛屿进度由测试角色决定。
-- 工具没有画面，不能检查像素、贴图、模型或实际渲染。未实现自主寻路、挖掘、放置或 NPC 操作。不会自动遍历所有按钮。请先审阅脚本内容。自定义点击会产生真实游戏效果，请勿对生产角色盲点。
+- 工具没有画面，不能检查像素、贴图、模型或实际渲染。未实现自主寻路。不会自动遍历所有按钮。请先审阅脚本内容。自定义点击会产生真实游戏效果，请勿对生产角色盲点。
 - v0.1 曾验证本机隔离服 Java 离线登录、基岩微软登录、两端商店与市场跳转，以及基岩资源包哈希。订单仅测到资格拦截，未连接正式服。遇到错误请保留退出码和脱敏后的步骤记录。
 - 重新构建使用 ./build.ps1，依赖本机 Leaf libraries 与已固定的 dist/lib 协议包。Java 与基岩的 Geyser 库不能互换。
 

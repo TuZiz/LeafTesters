@@ -1,4 +1,8 @@
 import java.util.*;
+import org.cloudburstmc.math.vector.*;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.entity.*;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.level.*;
+import org.geysermc.mcprotocollib.protocol.data.game.entity.object.Direction;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.*;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.title.*;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.scoreboard.ClientboundSetScorePacket;
@@ -97,8 +101,80 @@ public class JavaTester extends Tester {
         };
     }
     void operate(String op,int i,int to){client.send(action(op,i,to));}
+    final Map<UUID,String> profiles=new HashMap<>();
+    final Map<Integer,UUID> actorIds=new HashMap<>();
+    void sendWorld(Packet p){client.send(p);}
+    void stopMoving(){sendWorld(new ServerboundPlayerInputPacket(false,false,false,false,false,world.sneak,false));}
+    void motion(Vector3d delta,boolean forward,boolean jumping,boolean ground){
+        x=world.pos.getX();y=world.pos.getY();z=world.pos.getZ();yaw=world.yaw;pitch=world.pitch;
+        sendWorld(new ServerboundPlayerInputPacket(forward,false,false,false,jumping,world.sneak,false));
+        sendWorld(new ServerboundMovePlayerPosRotPacket(ground,false,x,y,z,yaw,pitch));
+        sendWorld(ServerboundClientTickEndPacket.INSTANCE);
+    }
+    void interact(long id){
+        sendWorld(new ServerboundInteractPacket(Math.toIntExact(id),Hand.MAIN_HAND,Vector3d.from(0,.8,0),world.sneak));
+    }
+    void blockAction(String action,Vector3i pos,int side,Vector3d hit){
+        Direction face=Direction.valueOf(World.FACES.get(side).toUpperCase(Locale.ROOT));
+        if(action.equals("use")){
+            sendWorld(new ServerboundUseItemOnPacket(pos,face,Hand.MAIN_HAND,(float)hit.getX(),(float)hit.getY(),
+                (float)hit.getZ(),false,false,++sequence));
+        }else{
+            var phase=switch(action){
+                case "start"->PlayerAction.START_DIGGING;
+                case "finish"->PlayerAction.FINISH_DIGGING;
+                default->PlayerAction.CANCEL_DIGGING;
+            };
+            sendWorld(new ServerboundPlayerActionPacket(phase,pos,face,++sequence));
+        }
+    }
+    void shift(long id,double dx,double dy,double dz){
+        var actor=world.actors.get(id);
+        if(actor!=null)world.update(id,null,actor.pos().add(dx,dy,dz));
+    }
     synchronized void receive(Session s,Packet packet){
         switch(packet){
+            case ClientboundChunkBatchFinishedPacket p->s.send(new ServerboundChunkBatchReceivedPacket(8f));
+            case ClientboundRespawnPacket p->{world.reset();actorIds.clear();containerOpen=false;window=-1;}
+            case ClientboundForgetLevelChunkPacket p->world.changes.keySet().removeIf(v->(v.getX()>>4)==p.getX()&&(v.getZ()>>4)==p.getZ());
+            case ClientboundBlockUpdatePacket p->world.changed(p.getEntry().getPosition(),p.getEntry().getBlock());
+            case ClientboundSectionBlocksUpdatePacket p->{for(var e:p.getEntries())world.changed(e.getPosition(),e.getBlock());}
+            case ClientboundPlayerInfoUpdatePacket p->{
+                for(var e:p.getEntries()){
+                    String name=plain(e.getDisplayName());
+                    if(name.isBlank()&&e.getProfile()!=null)name=e.getProfile().getName();
+                    if(name==null||name.isBlank())continue;
+                    profiles.put(e.getProfileId(),name);
+                    for(var entry:actorIds.entrySet())if(entry.getValue().equals(e.getProfileId()))world.update(entry.getKey(),name,null);
+                }
+            }
+            case ClientboundPlayerInfoRemovePacket p->p.getProfileIds().forEach(profiles::remove);
+            case ClientboundAddEntityPacket p->{
+                actorIds.put(p.getEntityId(),p.getUuid());
+                world.spawn(p.getEntityId(),p.getUuid().getLeastSignificantBits(),p.getType().name().toLowerCase(Locale.ROOT),
+                    profiles.getOrDefault(p.getUuid(),""),Vector3d.from(p.getX(),p.getY(),p.getZ()));
+            }
+            case ClientboundSetEntityDataPacket p->{
+                for(var meta:p.getMetadata())if(meta.getId()==2){
+                    Object value=meta.getValue();
+                    if(value instanceof Optional<?> opt)value=opt.orElse(null);
+                    world.update(p.getEntityId(),value instanceof Component name?plain(name):
+                        profiles.getOrDefault(actorIds.get(p.getEntityId()),""),null);
+                }
+            }
+            case ClientboundRemoveEntitiesPacket p->{
+                for(int id:p.getEntityIds()){world.actors.remove((long)id);actorIds.remove(id);}
+            }
+            case ClientboundMoveEntityPosPacket p->shift(p.getEntityId(),p.getMoveX(),p.getMoveY(),p.getMoveZ());
+            case ClientboundMoveEntityPosRotPacket p->shift(p.getEntityId(),p.getMoveX(),p.getMoveY(),p.getMoveZ());
+            case ClientboundEntityPositionSyncPacket p->world.update(p.getId(),null,p.getEndPosition());
+            case ClientboundTeleportEntityPacket p->{
+                var actor=world.actors.get((long)p.getId());
+                if(actor!=null){
+                    var r=p.getRelatives();var old=actor.pos();
+                    world.update(p.getId(),null,p.getPosition().add(r.contains(X)?old.getX():0,r.contains(Y)?old.getY():0,r.contains(Z)?old.getZ():0));
+                }
+            }
             case ClientboundSystemChatPacket p->{if(p.isOverlay())playerState.message("actionbar",plain(p.getContent()));else notice(plain(p.getContent()));}
             case ClientboundPlayerChatPacket p->playerState.message("chat",p.getUnsignedContent()==null?p.getContent():plain(p.getUnsignedContent()));
             case ClientboundDisguisedChatPacket p->playerState.message("chat",plain(p.getMessage()));
@@ -124,7 +200,7 @@ public class JavaTester extends Tester {
                 if(!Double.isFinite(x)||!Double.isFinite(y)||!Double.isFinite(z)||!Float.isFinite(yaw)||!Float.isFinite(pitch)){
                     fail("invalid teleport "+r);return;
                 }
-                playerState.position(x,y,z);
+                world.correct(Vector3d.from(x,y,z),yaw,pitch);
                 s.send(new ServerboundAcceptTeleportationPacket(p.getId(),x,y,z,yaw,pitch));
                 // 26.3 includes the position in teleport ACK. Do not send a second move in the same tick.
                 if(joined.getCount()>0)s.send(ServerboundPlayerLoadedPacket.INSTANCE);

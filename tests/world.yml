@@ -1,0 +1,29 @@
+name: 双端世界与对话模拟
+client: both
+steps:
+  - timeout: 1200
+  - select: 0
+  - look: 90 15
+  - assert: yaw == 90
+  - move: 0 1
+  - jump
+  - expect_position: 0 64 1 0.02
+  - sneak: 'on'
+  - sneak: 'off'
+  - use_block: 1 64 1 up
+  - expect_block_update: 1 64 1 5
+  - place_block: 1 64 1 up
+  - expect_block_update: 1 65 1 9
+  - break_block: 1 65 1 up 100
+  - expect_block_update: 1 65 1 0
+  - entities
+  - expect_entity: type:villager
+  - interact: id:42
+  - expect_dialogue: 欢迎
+  - choose: 接取任务
+  - expect_dialogue: 已接取
+  - talk: 守卫
+  - expect_dialogue: 欢迎
+  - choose: 接取任务
+  - expect_message: chat 已接取
+  - advance

@@ -1,5 +1,7 @@
 import com.google.gson.*;
 import java.util.*;
+import org.cloudburstmc.protocol.bedrock.data.definitions.BlockDefinition;
+import org.cloudburstmc.protocol.bedrock.data.entity.EntityDataTypes;
 import org.cloudburstmc.protocol.bedrock.data.definitions.SimpleBlockDefinition;
 import org.cloudburstmc.protocol.bedrock.data.definitions.SimpleItemDefinition;
 import org.cloudburstmc.protocol.bedrock.data.inventory.transaction.*;
@@ -145,7 +147,7 @@ public class BedrockTester extends Tester implements BedrockPacketHandler {
                 return new BedrockPeer(c,this::createSession){public int getRakVersion(){return 11;}};
             }
             protected void initSession(BedrockClientSession s){
-                event("SESSION NetherNet");session=s;s.setCodec(Bedrock_v2259.CODEC);s.setPacketHandler(BedrockTester.this);
+                event("SESSION NetherNet");session=s;s.setCodec(Bedrock_v2259.CODEC);s.getPeer().getCodecHelper().setBlockDefinitions(BLOCKS);s.setPacketHandler(BedrockTester.this);
                 var req=new RequestNetworkSettingsPacket();req.setProtocolVersion(VERSION);s.sendPacketImmediately(req);
             }
         };
@@ -170,13 +172,18 @@ public class BedrockTester extends Tester implements BedrockPacketHandler {
     }
     void form(int id,String json){
         var obj=JsonParser.parseString(json).getAsJsonObject();
+        npcId=Long.MIN_VALUE;
+        if(obj.has("content")&&obj.get("content").isJsonPrimitive())playerState.message("dialogue",obj.get("content").getAsString());
         String title=obj.get("title").getAsString();
         var buttons=new TreeMap<Integer,String>();
         if("form".equals(obj.get("type").getAsString())){
             var array=obj.getAsJsonArray("buttons");
             for(int i=0;i<array.size();i++)buttons.put(i,array.get(i).getAsJsonObject().get("text").getAsString());
         }
-        show(title,buttons,i->send(answer(id,i)),()->send(answer(id,-1)));
+        if("modal".equals(obj.get("type").getAsString())){
+            buttons.put(0,obj.get("button1").getAsString());buttons.put(1,obj.get("button2").getAsString());
+            show(title,buttons,i->{var reply=answer(id,i);reply.setFormData(i==0?"true\n":"false\n");send(reply);},()->send(answer(id,-1)));
+        }else show(title,buttons,i->send(answer(id,i)),()->send(answer(id,-1)));
     }
     static ItemStackRequestSlotData slot(ContainerSlotType type,int i,int id){
         return new ItemStackRequestSlotData(type,i,id,new FullContainerName(type,null));
@@ -228,15 +235,109 @@ public class BedrockTester extends Tester implements BedrockPacketHandler {
     void packs(ResourcePackClientResponsePacket.Status status,List<String> ids){
         var p=new ResourcePackClientResponsePacket();p.setStatus(status);p.getPackIds().addAll(ids);send(p);
     }
-    void heartbeat(){
-        if(position==null||closing)return;
-        var p=new PlayerAuthInputPacket();
-        p.setPosition(position);p.setRotation(rotation);p.setTick(++tick);p.setDelta(Vector3f.ZERO);
-        p.setMotion(Vector2f.ZERO);p.setAnalogMoveVector(Vector2f.ZERO);p.setRawMoveVector(Vector2f.ZERO);
-        p.setInteractRotation(Vector2f.ZERO);p.setCameraOrientation(Vector3f.UNIT_Z);
-        p.setInputMode(InputMode.MOUSE);p.setInputInteractionModel(InputInteractionModel.CROSSHAIR);p.setPlayMode(ClientPlayMode.NORMAL);
-        send(p);
+    // Retain wire IDs even when no local block palette is installed.
+    static final DefinitionRegistry<BlockDefinition> BLOCKS=new DefinitionRegistry<>(){
+        public BlockDefinition getDefinition(int id){return ()->id;}
+        public boolean isRegistered(BlockDefinition d){return d!=null;}
+    };
+    boolean priorSneak,teleported;
+    long lastInput;
+    synchronized void heartbeat(){
+        if(position==null||closing||System.nanoTime()-lastInput<TimeUnit.MILLISECONDS.toNanos(42))return;
+        input(Vector3f.ZERO,false,false,true,null);
     }
+    void motion(Vector3d delta,boolean forward,boolean jumping,boolean ground){
+        position=world.pos.add(0,1.62,0).toFloat();
+        rotation=Vector3f.from(world.pitch,world.yaw,world.yaw);
+        input(delta.toFloat(),forward,jumping,ground,null);
+    }
+    void input(Vector3f delta,boolean forward,boolean jumping,boolean ground,PlayerBlockActionData block){
+        var p=new PlayerAuthInputPacket();
+        p.setPosition(position);p.setRotation(rotation);p.setTick(++tick);p.setDelta(delta);
+        var motion=forward?Vector2f.UNIT_Y:Vector2f.ZERO;
+        p.setMotion(motion);p.setAnalogMoveVector(motion);p.setRawMoveVector(motion);
+        var flags=p.getInputData();
+        if(forward)flags.add(PlayerAuthInputData.UP);
+        if(ground)flags.add(PlayerAuthInputData.VERTICAL_COLLISION);
+        if(jumping){flags.add(PlayerAuthInputData.START_JUMPING);flags.add(PlayerAuthInputData.JUMPING);}
+        if(teleported){flags.add(PlayerAuthInputData.HANDLE_TELEPORT);teleported=false;}
+        if(world.sneak)flags.add(PlayerAuthInputData.SNEAKING);
+        if(priorSneak!=world.sneak)flags.add(world.sneak?PlayerAuthInputData.START_SNEAKING:PlayerAuthInputData.STOP_SNEAKING);
+        priorSneak=world.sneak;
+        if(block!=null){flags.add(PlayerAuthInputData.PERFORM_BLOCK_ACTIONS);p.getPlayerActions().add(block);}
+        double yaw=Math.toRadians(rotation.getY()),pitch=Math.toRadians(rotation.getX());
+        p.setInteractRotation(Vector2f.from(rotation.getX(),rotation.getY()));
+        p.setCameraOrientation(Vector3f.from(-Math.sin(yaw)*Math.cos(pitch),-Math.sin(pitch),Math.cos(yaw)*Math.cos(pitch)));
+        p.setInputMode(InputMode.MOUSE);p.setInputInteractionModel(InputInteractionModel.CROSSHAIR);p.setPlayMode(ClientPlayMode.NORMAL);
+        lastInput=System.nanoTime();send(p);
+    }
+    InventoryTransactionPacket hand(){
+        int selected=playerState.values.getOrDefault("held",0d).intValue();
+        Scenario.require(bag[selected]!=null,"背包尚未同步，请先 select 快捷格");
+        return (InventoryTransactionPacket)action("use",selected,0);
+    }
+    void interact(long id){
+        var p=hand();p.setTransactionType(InventoryTransactionType.ITEM_USE_ON_ENTITY);
+        p.setRuntimeEntityId(id);p.setActionType(0);p.setClickPosition(Vector3f.from(0,.8f,0));send(p);
+    }
+    final Map<Vector3i,Integer> blockIds=new LinkedHashMap<>();
+    void updateBlock(Vector3i pos,BlockDefinition definition){
+        if(definition==null)return;
+        if(blockIds.size()>=4096)blockIds.remove(blockIds.keySet().iterator().next());
+        blockIds.put(pos,definition.getRuntimeId());world.changed(pos,definition.getRuntimeId());
+    }
+    void blockAction(String action,Vector3i pos,int side,Vector3d hit){
+        if(action.equals("use")){
+            var p=hand();p.setActionType(0);p.setBlockPosition(pos);p.setBlockFace(side);p.setClickPosition(hit.toFloat());
+            p.setBlockDefinition(BLOCKS.getDefinition(blockIds.getOrDefault(pos,0)));send(p);
+        }else{
+            var b=new PlayerBlockActionData();b.setBlockPosition(pos);b.setFace(side);
+            b.setAction(switch(action){
+                case "start"->PlayerActionType.START_BREAK;
+                case "finish"->PlayerActionType.BLOCK_PREDICT_DESTROY;
+                default->PlayerActionType.ABORT_BREAK;
+            });
+            input(Vector3f.ZERO,false,false,true,b);
+        }
+    }
+    long npcId=Long.MIN_VALUE;
+    void npc(NpcDialoguePacket p){
+        if(p.getAction()==NpcDialoguePacket.Action.CLOSE){
+            if(npcId==p.getUniqueEntityId()){clear();npcId=Long.MIN_VALUE;}
+            return;
+        }
+        npcId=p.getUniqueEntityId();
+        var choices=new TreeMap<Integer,String>();
+        String json=p.getActionJson();
+        if(json!=null&&!json.isBlank()){
+            var raw=JsonParser.parseString(json);
+            if(raw.isJsonArray()){
+                int i=0;
+                for(var entry:raw.getAsJsonArray()){
+                    var obj=entry.getAsJsonObject();
+                    for(String key:List.of("button_name","buttonName","name"))if(obj.has(key)&&obj.get(key).isJsonPrimitive()){
+                        choices.put(i,obj.get(key).getAsString());break;
+                    }
+                    i++;
+                }
+            }
+        }
+        playerState.message("dialogue",p.getDialogue());
+        show(Objects.toString(p.getNpcName(),""),choices,i->answerNpc(p,i),()->answerNpc(p,-1));
+    }
+    void answerNpc(NpcDialoguePacket p,int index){
+        var actor=world.actors.values().stream().filter(a->a.unique()==p.getUniqueEntityId()).findFirst()
+            .orElseThrow(()->new IllegalStateException("对话实体已离开"));
+        var reply=new NpcRequestPacket();reply.setRuntimeEntityId(actor.id());
+        reply.setRequestType(index<0?NpcRequestType.EXECUTE_CLOSING_COMMANDS:NpcRequestType.EXECUTE_COMMAND_ACTION);
+        reply.setSceneName(Objects.toString(p.getSceneName(),""));reply.setCommand("");reply.setActionType(Math.max(0,index));
+        npcId=Long.MIN_VALUE;send(reply);
+    }
+    void actorMove(long id,Vector3f position){
+        var actor=world.actors.get(id);
+        if(actor!=null)world.update(id,null,position.toDouble().sub(0,actor.type().equals("player")?1.62:0,0));
+    }
+
     final ItemData[] bag=new ItemData[36];
     record Pending(int id,int source,int target,ItemData from,ItemData to){}
     Pending transfer;
@@ -319,7 +420,7 @@ public class BedrockTester extends Tester implements BedrockPacketHandler {
             if(name!=null)playerState.put(name,attr.getValue());
         }
     }
-    void coordinates(){playerState.position(position.getX(),position.getY()-1.62,position.getZ());}
+    void coordinates(){world.correct(position.toDouble().sub(0,1.62,0),rotation.getY(),rotation.getX());}
 
     boolean pendingAction(){return transfer!=null;}
     public synchronized PacketSignal handlePacket(BedrockPacket packet){
@@ -389,14 +490,49 @@ public class BedrockTester extends Tester implements BedrockPacketHandler {
                 }
                 case ResourcePackStackPacket p->{check(pending.isEmpty());packs(ResourcePackClientResponsePacket.Status.COMPLETED,List.of());}
                 case StartGamePacket p->{
-                    entity=p.getRuntimeEntityId();position=p.getPlayerPosition();coordinates();tick=p.getCurrentTick();
+                    entity=p.getRuntimeEntityId();position=p.getPlayerPosition();tick=p.getCurrentTick();
                     rotation=Vector3f.from(p.getRotation().getX(),p.getRotation().getY(),p.getRotation().getY());
+                    coordinates();
                     var radius=new RequestChunkRadiusPacket();radius.setRadius(4);radius.setMaxRadius(4);send(radius);
                     channel.eventLoop().scheduleAtFixedRate(this::heartbeat,50,50,TimeUnit.MILLISECONDS);
                 }
                 case ItemComponentPacket p->session.getPeer().getCodecHelper().setItemDefinitions(
                     SimpleDefinitionRegistry.<ItemDefinition>builder().addAll(p.getItems()).build());
-                case MovePlayerPacket p->{if(p.getRuntimeEntityId()==entity){position=p.getPosition();coordinates();rotation=p.getRotation();}}
+                case MovePlayerPacket p->{
+                    if(p.getRuntimeEntityId()==entity){
+                        position=p.getPosition();rotation=p.getRotation();coordinates();
+                        if(p.getMode()==MovePlayerPacket.Mode.TELEPORT)teleported=true;
+                    }else actorMove(p.getRuntimeEntityId(),p.getPosition());
+                }
+                case CorrectPlayerMovePredictionPacket p->{position=p.getPosition();coordinates();}
+                case ChangeDimensionPacket p->{
+                    world.reset();blockIds.clear();window=-1;containerOpen=false;npcId=Long.MIN_VALUE;
+                    position=p.getPosition();coordinates();
+                    var ack=new PlayerActionPacket();ack.setRuntimeEntityId(entity);ack.setAction(PlayerActionType.DIMENSION_CHANGE_SUCCESS);
+                    ack.setBlockPosition(Vector3i.ZERO);ack.setResultPosition(Vector3i.ZERO);send(ack);
+                }
+                case UpdateBlockPacket p->{if(p.getDataLayer()==0)updateBlock(p.getBlockPosition(),p.getDefinition());}
+                case UpdateSubChunkBlocksPacket p->{for(var entry:p.getStandardBlocks())updateBlock(entry.getPosition(),entry.getDefinition());}
+                case AddPlayerPacket p->world.spawn(p.getRuntimeEntityId(),p.getUniqueEntityId(),"player",
+                    Objects.toString(p.getMetadata().get(EntityDataTypes.NAME),p.getUsername()),p.getPosition().toDouble().sub(0,1.62,0));
+                case AddEntityPacket p->world.spawn(p.getRuntimeEntityId(),p.getUniqueEntityId(),Objects.toString(p.getIdentifier(),"unknown"),
+                    Objects.toString(p.getMetadata().get(EntityDataTypes.NAME),""),p.getPosition().toDouble());
+                case SetEntityDataPacket p->{
+                    var name=p.getMetadata().get(EntityDataTypes.NAME);
+                    if(name!=null)world.update(p.getRuntimeEntityId(),name.toString(),null);
+                }
+                case MoveEntityAbsolutePacket p->actorMove(p.getRuntimeEntityId(),p.getPosition());
+                case MoveEntityDeltaPacket p->{
+                    var actor=world.actors.get(p.getRuntimeEntityId());
+                    if(actor!=null){
+                        var f=p.getFlags();var prev=actor.pos();
+                        world.update(actor.id(),null,Vector3d.from(f.contains(MoveEntityDeltaPacket.Flag.HAS_X)?p.getX():prev.getX(),
+                            f.contains(MoveEntityDeltaPacket.Flag.HAS_Y)?p.getY()-(actor.type().equals("player")?1.62:0):prev.getY(),
+                            f.contains(MoveEntityDeltaPacket.Flag.HAS_Z)?p.getZ():prev.getZ()));
+                    }
+                }
+                case RemoveEntityPacket p->world.actors.values().removeIf(a->a.unique()==p.getUniqueEntityId());
+                case NpcDialoguePacket p->npc(p);
                 case NetworkStackLatencyPacket p->{
                     if(p.isFromServer()){var reply=new NetworkStackLatencyPacket();reply.setTimestamp(p.getTimestamp());reply.setFromServer(false);send(reply);}
                 }

@@ -1,0 +1,11 @@
+name: NPC 任务对话
+client: both
+steps:
+  # 先把测试角色放在已配置的 NPC 三格内，将名称和反馈改成实际文字。
+  - select: 0
+  - entities
+  - expect_entity: 守卫
+  - talk: 守卫
+  - expect_dialogue: 欢迎
+  - choose: 接取任务
+  - expect_dialogue: 已接取

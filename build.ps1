@@ -26,7 +26,7 @@ foreach($main in 'JavaTester','BedrockTester'){
  $cp=(($libs|ForEach-Object {"lib/"+$_.Name}) -join ' ')
  $out="build/$main-$([guid]::NewGuid().ToString('N'))"
  New-Item -ItemType Directory $out|Out-Null
- javac "-J-Duser.language=en" -proc:none -encoding UTF-8 --release 25 -cp ($libs.FullName -join ";") -d $out src/Tester.java src/PlayerState.java src/Scenario.java "src/$main.java" @extra
+ javac "-J-Duser.language=en" -proc:none -encoding UTF-8 --release 25 -cp ($libs.FullName -join ";") -d $out src/Tester.java src/World.java src/PlayerState.java src/Scenario.java "src/$main.java" @extra
  if($LASTEXITCODE){throw 'compile failed'}
  ("Manifest-Version: 1.0"+[Environment]::NewLine+"Main-Class: $main"+[Environment]::NewLine+"Class-Path: "+($cp -replace '(.{54})',('$1'+[Environment]::NewLine+' '))+[Environment]::NewLine) | Set-Content "$out.mf" -Encoding ascii
  if($main -eq 'JavaTester'){

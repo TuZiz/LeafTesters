@@ -1,0 +1,9 @@
+name: 交互测试区按钮
+client: both
+steps:
+  # 替换方块坐标、点击面和插件提示。第 0 格应为空。
+  - expect_slot: 0 empty
+  - select: 0
+  - clear_messages
+  - use_block: 1 64 1 up
+  - expect_message: actionbar 已激活
