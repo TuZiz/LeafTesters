@@ -1,8 +1,53 @@
-# Leaf 双端菜单测试工具 0.1
+# LeafTesters 双端流程测试工具 0.2.0
 
 本机独立运行，JDK 25。不要放入 plugins。保留 dist/lib 和两个 JAR 的相对位置。两端使用独立的协议依赖，Java 26.3 锁定 777，Bedrock 26.71 锁定 2259，连接方式为 NetherNet 内置信令。仅供本机授权测试。
 
-## 从这里开始
+## v0.2 双端流程测试
+
+Windows x64 下载 [免安装版](https://github.com/TuZiz/LeafTesters/releases/download/v0.2.0/LeafTesters-0.2.0-windows-x64.zip)，完整解压，双击 SelfTest.cmd 验证环境。以下命令在解压目录打开 PowerShell 运行。前两条只检查语法，后两条需要将 HOST 和 PORT 替换成获准连接的服务器地址与端口。
+
+    .\JavaTester.cmd lint examples/status.yml examples/orders.txt
+    .\BedrockTester.cmd lint examples/item-flow.yml
+    .\JavaTester.cmd connect HOST PORT examples/status.yml
+    .\BedrockTester.cmd connect HOST PORT examples/status.yml
+
+原有 UTF-8 TXT 脚本可直接运行。YAML 支持 name、client（java、bedrock 或 both）和 steps。每步写一行指令或单键映射。both 表示两端均可运行，两个测试器分别执行。lint 允许检查隔离服专用指令，连接前会按实际地址再次校验。所有动作都用真实测试角色执行，尤其注意 use、drop 和建岛脚本。
+
+下面的例子假设第一个快捷格放着纸质兑换券，插件成功后消耗一张并给出提示。按目标插件改写，先用 inventory 确认各端的实际标识。
+
+```yaml
+name: 兑换一张票
+client: both
+steps:
+  - expect_slot: 0 paper
+  - save: ticket item:paper
+  - select: 0
+  - clear_messages
+  - use
+  - expect_message: any 兑换成功
+  - delta: ticket == -1
+```
+
+| 指令 | 行为 |
+|---|---|
+| state / inventory | 输出当前指标或已同步的背包格和物品。未知数据不算零 |
+| assert health > 0 | 等待数值达到条件。支持 health、food、saturation、level、xp（当前等级进度）、x、y、z、held、free |
+| expect_item stone >= 3 | 汇总 36 格，支持命名空间、原版简写或 name:显示名（无空格），不含装备、副手和光标 |
+| expect_slot 0 empty | 等待指定格为空，或用物品 ID 替换 empty |
+| save start item:stone / delta start == -1 | 记录基线并比较当前值减基线的差值。也可保存 health 等指标 |
+| clear_messages / expect_message title 成功 | 清空消息或按子串匹配，频道有 chat、title、subtitle、actionbar、bossbar、score、any |
+| select 0 / use | 选择快捷格或请求向空气使用主手物品。后续用消息、菜单或数量变化确认效果 |
+| swap 10 1 | 交换第 10 号背包格和第 1 号快捷格。源格须有物品，两格内容须可区分 |
+| drop | 从已选快捷格丢出一个物品。与 swap 一样等待背包更新 |
+| timeout 5000 | 此后每个断言的超时毫秒数，默认 15000，范围 1 到 120000 |
+
+- 比较符支持 ==、!=、>=、<=、>、<。数字按协议原值比较。基岩 Y 按站立视角减 1.62 估算，姿态变化有误差。held 包含本地选择。不同版本的物品 ID、翻译和消息分段可能不同。
+- 背包格从 0 起，0–8 为快捷栏，9–35 为主背包。关掉容器后再操作。服务器未同步、拒绝或延迟回包时可能超时，重试前先检查物品。只支持快捷切换、主手使用、与快捷格交换和单个丢弃，未实现合成和自动装备。
+- 保留最近 256 条非空消息，匹配成功会消费该条，操作前用 clear_messages 隔离旧事件。score、bossbar 监听更新包，不重建完整画面。报告记录步骤和断言结果，不主动转储全部聊天。
+- TXT 报告的 STEP 对应原文件行号，YAML 对应步骤序号。脚本失败会中止并以非零状态退出。脚本与报告勿写入敏感信息。
+- 开发环境使用 JDK 25，先运行 ./build.ps1，再运行 ./tests/offline.ps1。后者使用模拟回包验证 YAML 兑换、TXT 换格与丢弃、拒绝回执和语法失败，不登录服务器。
+
+## 直接使用 JAR
 
 在本目录打开 PowerShell。以下两条命令只在内存中执行测试，不启动游戏、不联网。输出中同名、未解锁是预设用例，末行 PASS offline 表示通过。SLF4J 无日志提供器提示不影响退出码。
 
@@ -38,8 +83,8 @@ Java local 仅连接本机离线模式，默认测试角色 LeafUITest。Java �
 - examples/java-market.txt 和 java-shop.txt 按本地 StarMarket、Ymshop 菜单定义编写。Java 只处理普通九列菜单上半区有名称的物品，按左键提交。Java 不渲染资源包，收到请求会拒绝，强制包服务器可能断开。
 - examples/bedrock-shop.txt 和 bedrock-market-empty.txt 针对 BedrockUI 的按钮表单。后者适用于无在售商品的市场，有货时入口可能收在功能页。基岩支持简单表单选择、取消、普通箱子有名称的物品点击。输入表单与双按钮弹窗目前仅支持取消。基岩分块包在内存核对 SHA256，不执行资源内容。
 - examples/orders.txt 两端共用。岛屿进度由测试角色决定。
-- 工具没有画面，不能检查像素、贴图、模型或实际渲染。当前版本聚焦菜单，未实现自主寻路、挖掘、放置或 NPC 操作。不会自动遍历所有按钮。示例不执行最终购买、上架、交货或领取。自定义点击会产生真实游戏效果，请勿对生产角色盲点。
-- 已验证本机隔离服 Java 离线登录、基岩微软登录、两端商店与市场跳转，以及基岩资源包哈希。订单仅测到资格拦截，未连接正式服。遇到错误请保留退出码和脱敏后的步骤记录。
+- 工具没有画面，不能检查像素、贴图、模型或实际渲染。未实现自主寻路、挖掘、放置或 NPC 操作。不会自动遍历所有按钮。请先审阅脚本内容。自定义点击会产生真实游戏效果，请勿对生产角色盲点。
+- v0.1 曾验证本机隔离服 Java 离线登录、基岩微软登录、两端商店与市场跳转，以及基岩资源包哈希。订单仅测到资格拦截，未连接正式服。遇到错误请保留退出码和脱敏后的步骤记录。
 - 重新构建使用 ./build.ps1，依赖本机 Leaf libraries 与已固定的 dist/lib 协议包。Java 与基岩的 Geyser 库不能互换。
 
 

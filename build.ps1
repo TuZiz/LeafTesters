@@ -26,9 +26,17 @@ foreach($main in 'JavaTester','BedrockTester'){
  $cp=(($libs|ForEach-Object {"lib/"+$_.Name}) -join ' ')
  $out="build/$main-$([guid]::NewGuid().ToString('N'))"
  New-Item -ItemType Directory $out|Out-Null
- javac "-J-Duser.language=en" -proc:none -encoding UTF-8 --release 25 -cp ($libs.FullName -join ";") -d $out src/Tester.java "src/$main.java" @extra
+ javac "-J-Duser.language=en" -proc:none -encoding UTF-8 --release 25 -cp ($libs.FullName -join ";") -d $out src/Tester.java src/PlayerState.java src/Scenario.java "src/$main.java" @extra
  if($LASTEXITCODE){throw 'compile failed'}
  ("Manifest-Version: 1.0"+[Environment]::NewLine+"Main-Class: $main"+[Environment]::NewLine+"Class-Path: "+($cp -replace '(.{54})',('$1'+[Environment]::NewLine+' '))+[Environment]::NewLine) | Set-Content "$out.mf" -Encoding ascii
+ if($main -eq 'JavaTester'){
+  # Pinned Java777 registers each item in static initializer order.
+  $ids=@(javap -cp "$lib/Java777.jar" -c org.geysermc.geyser.item.Items | ForEach-Object {
+   if($_ -match 'putstatic .+// Field (\w+):Lorg/geysermc/geyser/item/'){ 'minecraft:'+$Matches[1].ToLowerInvariant() }
+  })
+  if($ids.Count -ne 1658 -or $ids[0] -ne 'minecraft:air' -or $ids[1] -ne 'minecraft:stone'){throw 'Java item index mismatch'}
+  $ids | Set-Content "$out/items.txt" -Encoding ascii
+ }
  jar cfm "$out.jar" "$out.mf" -C $out .
  if($LASTEXITCODE){throw 'jar failed'}
  Copy-Item "$out.jar" "dist/$main.jar" -Force

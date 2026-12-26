@@ -10,6 +10,11 @@ import net.raphimc.minecraftauth.msa.model.MsaDeviceCode;
 abstract class Tester implements AutoCloseable {
     final CountDownLatch joined=new CountDownLatch(1);
     volatile String failure;
+    final PlayerState playerState=new PlayerState(this);
+    abstract void operate(String action,int slot,int target);
+    boolean pendingAction(){return false;}
+    boolean hasView(){return view!=null;}
+    String platform(){return getClass().getSimpleName().startsWith("Java")?"java":"bedrock";}
     record View(String title,Map<Integer,String> entries,java.util.function.IntConsumer press,Runnable cancel){}
     private View view;
     final List<String> log=new CopyOnWriteArrayList<>();
@@ -40,6 +45,7 @@ abstract class Tester implements AutoCloseable {
     boolean locked;
     synchronized void notice(String msg){
         if(msg==null)return;
+        playerState.message("chat",msg);
         if(msg.contains("supply-head")||msg.contains("supply-stone")||msg.contains("supply-wood")||msg.contains("supply-core")){
             fail("订单显示未翻译的供货条件");return;
         }
@@ -51,7 +57,7 @@ abstract class Tester implements AutoCloseable {
         }
     }
     synchronized void orderResult()throws Exception{
-        long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
+        long end=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(playerState.timeout);
         while(failure==null&&!locked&&view==null){
             if(System.nanoTime()>=end)throw new IOException("order timeout");
             wait(200);
@@ -61,7 +67,7 @@ abstract class Tester implements AutoCloseable {
     }
     synchronized void clear(){view=null;}
     synchronized void expect(String title)throws Exception{
-        long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
+        long end=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(playerState.timeout);
         while(failure==null&&(view==null||!view.title().contains(title))){
             if(System.nanoTime()>=end)throw new IOException("timeout");
             wait(200);
@@ -81,7 +87,7 @@ abstract class Tester implements AutoCloseable {
         clear();v.press().accept(slot);
     }
     synchronized void button(String expected)throws Exception{
-        long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
+        long end=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(playerState.timeout);
         while(failure==null&&(view==null||!view.entries().containsValue(expected))){
             if(System.nanoTime()>=end)throw new IOException("missing button");
             wait(200);
@@ -91,10 +97,11 @@ abstract class Tester implements AutoCloseable {
     private boolean isolatedQA;
     static final Set<String> COMMANDS=Set.of("orders","market","ymshop open main","servermenu","starorder bounty normal");
     void step(String line,boolean manual)throws Exception{
-        String[] a=line.strip().split(" ",2);
+        Scenario.validate(line,isolatedQA);
+        String[] a=line.strip().split("\\s+",2);
         String arg=a.length>1?a[1].strip():"";
         switch(a[0]){
-            case "open"->{check(COMMANDS.contains(arg)||(isolatedQA&&arg.equals("home create")));synchronized(this){clear();locked=false;}command(arg);}
+            case "open"->{synchronized(this){clear();locked=false;}command(arg);}
             case "orderResult"->orderResult();
             case "expect"->{check(!arg.isBlank());expect(arg);}
             case "click"->{if(!manual)button(arg);press(arg);}
@@ -103,17 +110,41 @@ abstract class Tester implements AutoCloseable {
             case "back"->{synchronized(this){var v=view;check(v!=null);clear();v.cancel().run();}}
             case "wait"->{int ms=Integer.parseInt(arg);check(ms>=0&&ms<=15000);Thread.sleep(ms);}
             case "list"->{synchronized(this){if(view!=null)event(view.title()+" "+view.entries());}}
-            default->throw new IllegalArgumentException("unsupported");
+            default->{synchronized(this){playerState.execute(a[0],arg);}}
         }
-        event("OK "+(Set.of("open","expect","click","button","slot").contains(a[0])?line:a[0]));
+        event("OK "+line);
+    }
+    void scenarioTest()throws Exception{
+        step("assert health >= 10",false);
+        step("expect_item stone == 3",false);
+        step("expect_slot 0 minecraft:stone",false);
+        step("expect_message title 测试",false);
+        step("save before item:stone",false);
+        synchronized(this){playerState.slot(0,null);}
+        step("delta before == -3",false);
+        step("timeout 5",false);
+        for(String bad:List.of("expect_message title 测试","assert health < 0","expect_slot 0 stone")){
+            try{step(bad,false);throw new AssertionError(bad);}
+            catch(IllegalStateException expected){check(expected.getMessage().startsWith("超时"));}
+        }
+        step("timeout 15000",false);
+        event("PASS scenario "+platform());
     }
     void run(String[] args){
         int code=0;
         boolean live=false;
         try{
-            if(args.length==0){System.out.println("selftest | connect HOST PORT [script.txt]"+(getClass().getSimpleName().equals("JavaTester")?" | local PORT [script.txt]":""));return;}
+            if(args.length==0){System.out.println("selftest | lint FILE... | connect HOST PORT [script.txt]"+(getClass().getSimpleName().equals("JavaTester")?" | local PORT [script.txt]":""));return;}
+            if(args[0].equals("lint")){
+                check(args.length>1);
+                for(int j=1;j<args.length;j++){
+                    Path file=Path.of(args[j]);
+                    event("PASS lint "+file.getFileName()+" "+Scenario.read(file,platform(),true).size());
+                }
+                return;
+            }
             if(args[0].equals("selftest")){
-                test();int[] out={-1};
+                test();scenarioTest();int[] out={-1};
                 show("测试",Map.of(2,"同名",4,"同名",6,"〔7〕返回"),i->out[0]=i,()->{});
                 try{press("同名");}catch(IllegalStateException expected){}
                 check(out[0]==-1);press("返回");check(out[0]==6&&view==null);
@@ -128,23 +159,27 @@ abstract class Tester implements AutoCloseable {
             int port=Integer.parseInt(args[i]);check(port>0&&port<65536);
             String host=local?"127.0.0.1":args[1];
             boolean manual=args.length==i+1;
-            var steps=manual?List.<String>of():Files.readAllLines(Path.of(args[i+1]));
-            isolatedQA=(local&&port==25975&&getClass().getSimpleName().equals("JavaTester"))||("127.0.0.1".equals(host)&&port==25976&&getClass().getSimpleName().equals("BedrockTester"));live=true;connect(host,port,local);
+            isolatedQA=(local&&port==25975&&getClass().getSimpleName().equals("JavaTester"))||("127.0.0.1".equals(host)&&port==25976&&getClass().getSimpleName().equals("BedrockTester"));
+            var steps=manual?List.<Scenario.Step>of():Scenario.read(Path.of(args[i+1]),platform(),isolatedQA);
+            live=true;connect(host,port,local);
             check(joined.await(120,TimeUnit.SECONDS)&&failure==null);
             if(manual){
-                System.out.println("open orders | open market | open ymshop open main | list | click 完整名称 | back | quit");
+                System.out.println("open orders | open market | open ymshop open main | list | click 完整名称 | back | state | inventory | select 0 | use | quit");
                 var input=new BufferedReader(System.console()==null?new InputStreamReader(System.in):System.console().reader());
                 for(String s;failure==null&&(s=input.readLine())!=null&&!s.equals("quit");){
-                    try{step(s,true);}catch(Exception e){event("操作未完成，请检查当前页面和按钮名称");}
+                    try{step(s,true);}catch(Exception e){event("操作未完成，请检查语法、状态和菜单");}
                 }
                 check(failure==null);
             }else{
-                int k=0;
-                for(String raw:steps){
-                    String s=raw.replace("\ufeff","").strip();if(s.isEmpty()||s.startsWith("#"))continue;
-                    event("STEP "+(++k));check(failure==null);step(s,false);
+                for(var step:steps){
+                    event("STEP "+step.index()+" "+step.text());
+                    check(failure==null);
+                    try{step(step.text(),false);}
+                    catch(IllegalArgumentException|IllegalStateException|IOException e){
+                        event("FAILED "+step.index()+" "+e.getMessage());throw e;
+                    }
                 }
-                check(k>0&&failure==null);event("PASS script");
+                check(failure==null);event("PASS script");
             }
         }catch(Throwable t){
             code=1;System.err.println("FAIL "+t.getClass().getSimpleName());
@@ -165,4 +200,3 @@ abstract class Tester implements AutoCloseable {
         }
     }
 }
-

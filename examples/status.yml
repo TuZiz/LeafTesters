@@ -1,0 +1,11 @@
+name: 双端登录后检查
+client: both
+steps:
+  - timeout: 15000
+  - assert: health > 0
+  - assert: free >= 0
+  - state
+  - inventory
+  - save: initial item:stone
+  - wait: 200
+  - delta: initial == 0

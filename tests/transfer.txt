@@ -1,0 +1,12 @@
+timeout 2000
+expect_item paper == 3
+select 0
+use
+expect_message actionbar 兑换成功
+expect_item paper == 2
+swap 0 1
+expect_slot 0 empty
+expect_slot 1 paper
+select 1
+drop
+expect_item paper == 1

@@ -1,0 +1,12 @@
+name: 使用快捷栏道具后检查插件反馈
+client: both
+steps:
+  # 按测试服道具和反馈文字修改。此示例会实际使用物品。
+  - expect_slot: 0 paper
+  - save: ticket item:paper
+  - select: 0
+  - clear_messages
+  - use
+  - expect_message: any 兑换成功
+  - delta: ticket == -1
+  - inventory

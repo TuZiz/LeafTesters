@@ -1,5 +1,8 @@
 import com.google.gson.*;
 import java.util.*;
+import org.cloudburstmc.protocol.bedrock.data.definitions.SimpleBlockDefinition;
+import org.cloudburstmc.protocol.bedrock.data.definitions.SimpleItemDefinition;
+import org.cloudburstmc.protocol.bedrock.data.inventory.transaction.*;
 import java.util.concurrent.*;
 import java.security.*;
 import java.nio.charset.StandardCharsets;
@@ -197,7 +200,7 @@ public class BedrockTester extends Tester implements BedrockPacketHandler {
             send(take(request,i,it.getNetId(),it.getCount()));request-=2;
         },()->{
             var p=new ContainerClosePacket();p.setId((byte)id);p.setType(ContainerType.CONTAINER);
-            window=-1;send(p);
+            window=-1;containerOpen=false;send(p);
         });
     }
     final Set<UUID> pending=new HashSet<>();
@@ -234,10 +237,124 @@ public class BedrockTester extends Tester implements BedrockPacketHandler {
         p.setInputMode(InputMode.MOUSE);p.setInputInteractionModel(InputInteractionModel.CROSSHAIR);p.setPlayMode(ClientPlayMode.NORMAL);
         send(p);
     }
+    final ItemData[] bag=new ItemData[36];
+    record Pending(int id,int source,int target,ItemData from,ItemData to){}
+    Pending transfer;
+    boolean containerOpen;
+    boolean hasView(){return containerOpen||super.hasView();}
+    void inventory(int i,ItemData it){
+        if(i<0||i>=36)return;
+        if(it==null||it.isNull()||it.getCount()<1){
+            bag[i]=ItemData.AIR;playerState.slot(i,null);return;
+        }
+        bag[i]=it;
+        String name=it.getTag()==null?"":it.getTag().getCompound("display").getString("Name","");
+        playerState.slot(i,new PlayerState.Item(it.getDefinition().getIdentifier(),it.getCount(),clean(name)));
+    }
+    ItemStackRequestSlotData bagSlot(int i){
+        var it=bag[i];
+        check(it.isNull()||it.getNetId()>0);
+        return slot(i<9?ContainerSlotType.HOTBAR:ContainerSlotType.INVENTORY,i,it.isNull()?0:it.getNetId());
+    }
+    BedrockPacket action(String op,int i,int to){
+        if(op.equals("select")){
+            var p=new MobEquipmentPacket();p.setRuntimeEntityId(entity);p.setContainerId(0);
+            p.setItem(bag[i]);p.setHotbarSlot(i);p.setInventorySlot(i);return p;
+        }
+        if(op.equals("use")){
+            var p=new InventoryTransactionPacket();
+            p.setTransactionType(InventoryTransactionType.ITEM_USE);p.setActionType(1);
+            p.setBlockPosition(Vector3i.ZERO);p.setBlockFace(-1);p.setHotbarSlot(i);
+            p.setItemInHand(bag[i]);p.setPlayerPosition(position);p.setClickPosition(Vector3f.ZERO);
+            p.setBlockDefinition(new SimpleBlockDefinition("minecraft:air",0,org.cloudburstmc.nbt.NbtMap.EMPTY));
+            p.setTriggerType(ItemUseTransaction.TriggerType.PLAYER_INPUT);
+            p.setClientInteractPrediction(ItemUseTransaction.PredictedResult.FAILURE);
+            p.setHand(HandSlot.MAINHAND);return p;
+        }
+        ItemStackRequestAction action=op.equals("drop")?new DropAction(1,bagSlot(i),false):new SwapAction(bagSlot(i),bagSlot(to));
+        var packet=new ItemStackRequestPacket();
+        packet.getRequests().add(new ItemStackRequest(request,new ItemStackRequestAction[]{action},new String[0]));
+        return packet;
+    }
+    void operate(String op,int i,int to){
+        var packet=action(op,i,to);
+        if(packet instanceof ItemStackRequestPacket){
+            check(transfer==null);
+            transfer=new Pending(request,i,op.equals("drop")?-1:to,bag[i],bag[to]);
+            request-=2;
+        }
+        send(packet);
+    }
+    void response(org.cloudburstmc.protocol.bedrock.data.inventory.itemstack.response.ItemStackResponse reply){
+        event("STACK "+reply.getResult());
+        var t=transfer;
+        if(t==null||reply.getRequestId()!=t.id)return;
+        transfer=null;
+        // v2259 status-based responses leave the legacy success flag false.
+        if(reply.getResult()!=org.cloudburstmc.protocol.bedrock.data.inventory.itemstack.response.ItemStackResponseStatus.OK){fail("背包操作被拒绝 "+reply.getResult());return;}
+        for(var group:reply.getContainers()){
+            if(!Set.of(ContainerSlotType.HOTBAR,ContainerSlotType.INVENTORY,ContainerSlotType.HOTBAR_AND_INVENTORY).contains(group.getContainer()))continue;
+            for(var slot:group.getItems()){
+                int i=slot.getSlot();
+                if(i!=t.source&&i!=t.target)continue;
+                ItemData original=t.target<0||i==t.target?t.from:t.to;
+                if(slot.getCount()==0)inventory(i,ItemData.AIR);
+                else if(!original.isNull()&&slot.getStackNetworkId()==original.getNetId())
+                    inventory(i,original.toBuilder().count(slot.getCount()).build());
+            }
+        }
+        notifyAll();
+    }
+    void attributes(UpdateAttributesPacket p){
+        if(p.getRuntimeEntityId()!=entity)return;
+        for(var attr:p.getAttributes()){
+            String name=switch(attr.getName()){
+                case "minecraft:health"->"health";
+                case "minecraft:player.hunger"->"food";
+                case "minecraft:player.saturation"->"saturation";
+                case "minecraft:player.level"->"level";
+                case "minecraft:player.experience"->"xp";
+                default->null;
+            };
+            if(name!=null)playerState.put(name,attr.getValue());
+        }
+    }
+    void coordinates(){playerState.position(position.getX(),position.getY()-1.62,position.getZ());}
+
+    boolean pendingAction(){return transfer!=null;}
     public synchronized PacketSignal handlePacket(BedrockPacket packet){
         try{
             switch(packet){
-                case TextPacket p->{if(p.getType()==TextPacket.Type.SYSTEM||p.getType()==TextPacket.Type.RAW)notice(p.getMessage());}
+                case TextPacket p->{
+                    switch(p.getType()){
+                        case SYSTEM,RAW->notice(p.getMessage());
+                        case TIP,POPUP,JUKEBOX_POPUP->playerState.message("actionbar",p.getMessage());
+                        default->playerState.message("chat",p.getMessage());
+                    }
+                }
+                case SetTitlePacket p->{
+                    switch(p.getType()){
+                        case TITLE,TITLE_JSON->playerState.message("title",p.getText());
+                        case SUBTITLE,SUBTITLE_JSON->playerState.message("subtitle",p.getText());
+                        case ACTIONBAR,ACTIONBAR_JSON->playerState.message("actionbar",p.getText());
+                        default->{}
+                    }
+                }
+                case BossEventPacket p->{
+                    if(p.getAction()==BossEventPacket.Action.CREATE||p.getAction()==BossEventPacket.Action.UPDATE_NAME)
+                        playerState.message("bossbar",p.getTitle());
+                }
+                case SetScorePacket p->{
+                    if(p.getAction()==SetScorePacket.Action.SET)for(var entry:p.getInfos())
+                        playerState.message("score",entry.getObjectiveId()+" "+Objects.toString(entry.getName(),"")+" "+entry.getScore());
+                }
+                case UpdateAttributesPacket p->attributes(p);
+                case SetHealthPacket p->playerState.put("health",p.getHealth());
+                case PlayerHotbarPacket p->{
+                    int slot=p.getSelectedHotbarSlot();
+                    if(p.isSelectHotbarSlot()&&p.getContainerId()==0&&slot>=0&&slot<9)playerState.put("held",slot);
+                }
+                case MobEquipmentPacket p->{if(p.getRuntimeEntityId()==entity&&p.getContainerId()==0&&p.getHotbarSlot()>=0&&p.getHotbarSlot()<9)playerState.put("held",p.getHotbarSlot());}
                 case NetworkSettingsPacket p->{
                     event("LOGIN Bedrock");
                     session.setCompression(p.getCompressionAlgorithm());session.sendPacketImmediately(login);login=null;
@@ -272,27 +389,30 @@ public class BedrockTester extends Tester implements BedrockPacketHandler {
                 }
                 case ResourcePackStackPacket p->{check(pending.isEmpty());packs(ResourcePackClientResponsePacket.Status.COMPLETED,List.of());}
                 case StartGamePacket p->{
-                    entity=p.getRuntimeEntityId();position=p.getPlayerPosition();tick=p.getCurrentTick();
+                    entity=p.getRuntimeEntityId();position=p.getPlayerPosition();coordinates();tick=p.getCurrentTick();
                     rotation=Vector3f.from(p.getRotation().getX(),p.getRotation().getY(),p.getRotation().getY());
                     var radius=new RequestChunkRadiusPacket();radius.setRadius(4);radius.setMaxRadius(4);send(radius);
                     channel.eventLoop().scheduleAtFixedRate(this::heartbeat,50,50,TimeUnit.MILLISECONDS);
                 }
                 case ItemComponentPacket p->session.getPeer().getCodecHelper().setItemDefinitions(
                     SimpleDefinitionRegistry.<ItemDefinition>builder().addAll(p.getItems()).build());
-                case MovePlayerPacket p->{if(p.getRuntimeEntityId()==entity){position=p.getPosition();rotation=p.getRotation();}}
+                case MovePlayerPacket p->{if(p.getRuntimeEntityId()==entity){position=p.getPosition();coordinates();rotation=p.getRotation();}}
                 case NetworkStackLatencyPacket p->{
                     if(p.isFromServer()){var reply=new NetworkStackLatencyPacket();reply.setTimestamp(p.getTimestamp());reply.setFromServer(false);send(reply);}
                 }
                 case ModalFormRequestPacket p->form(p.getFormId(),p.getFormData());
-                case ContainerOpenPacket p->{clear();items.clear();window=p.getType()==ContainerType.CONTAINER?Byte.toUnsignedInt(p.getId()):-1;}
-                case ContainerClosePacket p->{if(Byte.toUnsignedInt(p.getId())==window){clear();window=-1;}}
+                case ContainerOpenPacket p->{containerOpen=true;clear();items.clear();window=p.getType()==ContainerType.CONTAINER?Byte.toUnsignedInt(p.getId()):-1;}
+                case ContainerClosePacket p->{containerOpen=false;if(Byte.toUnsignedInt(p.getId())==window){clear();window=-1;}}
                 case InventoryContentPacket p->{
+                    if(p.getContainerId()==0){
+                        int i=0;for(var it:p.getContents())inventory(i++,it);
+                    }
                     if(window>0&&p.getContainerId()==window){
                         items.clear();int i=0;for(var it:p.getContents())items.put(i++,it);chest();
                     }
                 }
-                case InventorySlotPacket p->{if(window>0&&p.getContainerId()==window){items.put(p.getSlot(),p.getItem());chest();}}
-                case ItemStackResponsePacket p->{for(var e:p.getEntries())event("STACK "+e.getResult());}
+                case InventorySlotPacket p->{if(p.getContainerId()==0)inventory(p.getSlot(),p.getItem());else if(window>0&&p.getContainerId()==window){items.put(p.getSlot(),p.getItem());chest();}}
+                case ItemStackResponsePacket p->{for(var e:p.getEntries())response(e);}
                 case DisconnectPacket p->fail("Bedrock disconnect");
                 default->{}
             }
@@ -311,7 +431,19 @@ public class BedrockTester extends Tester implements BedrockPacketHandler {
         var helper=codec.createHelper();
         form(41,"{\"type\":\"form\",\"title\":\"星图 · 玩家市场\",\"buttons\":[{\"text\":\"〔1〕返回\"},{\"text\":\"〔4〕分类\"}]}");
         expect("玩家市场");
-        for(var packet:List.of(answer(41,1),answer(41,-1),take(-1,4,11,1))){
+        var stone=new SimpleItemDefinition("minecraft:stone",1,false);
+        helper.setBlockDefinitions(SimpleDefinitionRegistry.<org.cloudburstmc.protocol.bedrock.data.definitions.BlockDefinition>builder()
+            .add(new SimpleBlockDefinition("minecraft:air",0,org.cloudburstmc.nbt.NbtMap.EMPTY)).build());
+        helper.setItemDefinitions(SimpleDefinitionRegistry.<ItemDefinition>builder().add(stone).build());
+        var content=new InventoryContentPacket();content.setContainerId(0);
+        var stacks=new ArrayList<>(Collections.nCopies(36,ItemData.AIR));
+        stacks.set(0,ItemData.builder().definition(stone).count(3).usingNetId(true).netId(12).build());
+        content.setContents(stacks);handlePacket(content);
+        var stats=new UpdateAttributesPacket();stats.setRuntimeEntityId(entity);
+        stats.getAttributes().add(new AttributeData("minecraft:health",0,20,18));handlePacket(stats);
+        var banner=new SetTitlePacket();banner.setType(SetTitlePacket.Type.TITLE);banner.setText("测试");handlePacket(banner);
+        position=Vector3f.ZERO;
+        for(var packet:List.of(action("select",0,1),action("use",0,1),action("swap",0,1),action("drop",0,1),answer(41,1),answer(41,-1),take(-1,4,11,1))){
             var buf=io.netty.buffer.Unpooled.buffer();
             try{
                 codec.tryEncode(helper,buf,packet);
