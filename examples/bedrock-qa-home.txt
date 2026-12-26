@@ -1,0 +1,8 @@
+wait 2000
+open home create
+expect 创建家园
+click 确认唤醒空岛
+wait 7000
+open orders
+orderResult
+wait 1000
